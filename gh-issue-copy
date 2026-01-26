@@ -147,7 +147,18 @@ while [[ "$#" -gt 0 ]]; do
       shift 2
       ;;
     -*)
-      error "Unknown option: $1"
+      # Unknown option - capture it and its value to pass through to gh issue create
+      UNKNOWN_OPTION="$1"
+      shift
+      # Check if the next argument exists and is not another option
+      if [[ -n "${1:-}" ]] && [[ "$1" != -* ]]; then
+        # This option takes a value
+        CREATE_ARGS+=("$UNKNOWN_OPTION" "$1")
+        shift
+      else
+        # This is a flag without a value
+        CREATE_ARGS+=("$UNKNOWN_OPTION")
+      fi
       ;;
     *)
       # Positional argument
