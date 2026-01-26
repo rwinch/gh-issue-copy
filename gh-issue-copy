@@ -1,35 +1,417 @@
 #!/usr/bin/env bash
 set -e
 
-echo "Hello gh-issue-copy!"
+# gh-issue-copy: Copy GitHub issues or pull requests within or across repositories
+# Usage: gh issue-copy <source-issue> [destination-repo] [options]
 
-# Snippets to help get started:
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
 
-# Determine if an executable is in the PATH
-# if ! type -p ruby >/dev/null; then
-#   echo "Ruby not found on the system" >&2
-#   exit 1
-# fi
+# Function to print error messages
+error() {
+  echo -e "${RED}Error: $1${NC}" >&2
+  exit 1
+}
 
-# Pass arguments through to another command
-# gh issue list "$@" -R cli/cli
+# Function to print success messages
+success() {
+  echo -e "${GREEN}$1${NC}"
+}
 
-# Using the gh api command to retrieve and format information
-# QUERY='
-#   query($endCursor: String) {
-#     viewer {
-#       repositories(first: 100, after: $endCursor) {
-#         nodes {
-#           nameWithOwner
-#           stargazerCount
-#         }
-#       }
-#     }
-#   }
-# '
-# TEMPLATE='
-#   {{- range $repo := .data.viewer.repositories.nodes -}}
-#     {{- printf "name: %s - stargazers: %v\n" $repo.nameWithOwner $repo.stargazerCount -}}
-#   {{- end -}}
-# '
-# exec gh api graphql -f query="${QUERY}" --paginate --template="${TEMPLATE}"
+# Function to print info messages
+info() {
+  echo -e "${YELLOW}$1${NC}"
+}
+
+# Function to show usage
+show_usage() {
+  cat << EOF
+Usage: gh issue-copy <source-issue> [destination-repo] [options]
+
+Copy a GitHub issue or pull request to a new issue within the same repository 
+or to a different repository.
+
+Arguments:
+  source-issue       Issue or pull request number, or URL to copy from
+  destination-repo   (Optional) Target repository in OWNER/REPO format
+                     If not provided, copies within the current repository
+
+Options:
+  -t, --title <string>       Override the title from source issue
+  -b, --body <string>        Override the body from source issue
+  -l, --label <name>         Override labels (comma-separated or multiple flags)
+  -a, --assignee <login>     Override assignees (comma-separated or multiple flags)
+  -m, --milestone <name>     Override milestone from source issue
+  -p, --project <title>      Add to project(s) (multiple flags supported)
+  -h, --help                 Show this help message
+
+Examples:
+  # Copy issue #123 within the current repository
+  gh issue-copy 123
+
+  # Copy pull request #456 to an issue in another repository
+  gh issue-copy 456 owner/repo
+
+  # Copy with custom title and labels
+  gh issue-copy 123 --title "New title" --label "bug,enhancement"
+
+  # Copy using issue URL with overrides
+  gh issue-copy https://github.com/owner/repo/issues/123 --assignee "@me"
+
+  # Copy pull request using URL to a different repository with custom body
+  gh issue-copy https://github.com/owner/repo/pull/123 different-owner/different-repo -b "Custom body"
+
+  # Copy with multiple labels and projects
+  gh issue-copy 123 -l bug -l enhancement -p "Sprint 1" -p "Roadmap"
+
+Note: When override options are provided, they replace the values from the source issue.
+      The source reference will still be added to the body unless --body is specified.
+      Pull requests are copied as issues (not as pull requests).
+
+Required GitHub CLI Scopes:
+  This extension requires specific OAuth scopes. If you encounter authentication errors, run:
+    gh auth refresh -s 'read:project'        # For reading project data
+    gh auth refresh -s 'project'             # For adding issues to projects (--project flag)
+
+EOF
+}
+
+# Initialize override variables
+OVERRIDE_TITLE=""
+OVERRIDE_BODY=""
+OVERRIDE_LABELS=()
+OVERRIDE_ASSIGNEES=()
+OVERRIDE_MILESTONE=""
+OVERRIDE_PROJECTS=()
+
+# Parse arguments
+if [[ "$#" -eq 0 ]]; then
+  show_usage
+  exit 0
+fi
+
+# Parse positional arguments and options
+SOURCE_ISSUE=""
+DEST_REPO=""
+positional_count=0
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      show_usage
+      exit 0
+      ;;
+    -t|--title)
+      if [[ -z "${2:-}" ]] || [[ "$2" == -* ]]; then
+        error "Option $1 requires an argument"
+      fi
+      OVERRIDE_TITLE="$2"
+      shift 2
+      ;;
+    -b|--body)
+      if [[ -z "${2:-}" ]] || [[ "$2" == -* ]]; then
+        error "Option $1 requires an argument"
+      fi
+      OVERRIDE_BODY="$2"
+      shift 2
+      ;;
+    -l|--label)
+      if [[ -z "${2:-}" ]] || [[ "$2" == -* ]]; then
+        error "Option $1 requires an argument"
+      fi
+      OVERRIDE_LABELS+=("$2")
+      shift 2
+      ;;
+    -a|--assignee)
+      if [[ -z "${2:-}" ]] || [[ "$2" == -* ]]; then
+        error "Option $1 requires an argument"
+      fi
+      OVERRIDE_ASSIGNEES+=("$2")
+      shift 2
+      ;;
+    -m|--milestone)
+      if [[ -z "${2:-}" ]] || [[ "$2" == -* ]]; then
+        error "Option $1 requires an argument"
+      fi
+      OVERRIDE_MILESTONE="$2"
+      shift 2
+      ;;
+    -p|--project)
+      if [[ -z "${2:-}" ]] || [[ "$2" == -* ]]; then
+        error "Option $1 requires an argument"
+      fi
+      OVERRIDE_PROJECTS+=("$2")
+      shift 2
+      ;;
+    -*)
+      error "Unknown option: $1"
+      ;;
+    *)
+      # Positional argument
+      if [[ "$positional_count" -eq 0 ]]; then
+        SOURCE_ISSUE="$1"
+      elif [[ "$positional_count" -eq 1 ]]; then
+        DEST_REPO="$1"
+      else
+        error "Too many positional arguments. Expected at most 2 (source-issue and destination-repo)."
+      fi
+      positional_count=$((positional_count + 1))
+      shift
+      ;;
+  esac
+done
+
+# Validate required arguments
+if [[ -z "$SOURCE_ISSUE" ]]; then
+  error "Missing required argument: source-issue"
+fi
+
+# Parse source issue (could be URL or number)
+if [[ "$SOURCE_ISSUE" =~ ^https://github.com/([^/]+)/([^/]+)/issues/([0-9]+) ]]; then
+  SOURCE_OWNER="${BASH_REMATCH[1]}"
+  SOURCE_REPO_NAME="${BASH_REMATCH[2]}"
+  SOURCE_ISSUE_NUMBER="${BASH_REMATCH[3]}"
+  SOURCE_REPO="$SOURCE_OWNER/$SOURCE_REPO_NAME"
+elif [[ "$SOURCE_ISSUE" =~ ^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
+  SOURCE_OWNER="${BASH_REMATCH[1]}"
+  SOURCE_REPO_NAME="${BASH_REMATCH[2]}"
+  SOURCE_ISSUE_NUMBER="${BASH_REMATCH[3]}"
+  SOURCE_REPO="$SOURCE_OWNER/$SOURCE_REPO_NAME"
+elif [[ "$SOURCE_ISSUE" =~ ^[0-9]+$ ]]; then
+  SOURCE_ISSUE_NUMBER="$SOURCE_ISSUE"
+  # Get current repository
+  SOURCE_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) || error "Not in a git repository or unable to determine current repository"
+else
+  error "Invalid issue format. Please provide an issue/PR number or full GitHub URL."
+fi
+
+# Determine destination repository
+if [[ -z "$DEST_REPO" ]]; then
+  # If no destination specified, use source repository
+  DEST_REPO="$SOURCE_REPO"
+  info "Copying issue #$SOURCE_ISSUE_NUMBER within $SOURCE_REPO"
+else
+  info "Copying issue #$SOURCE_ISSUE_NUMBER from $SOURCE_REPO to $DEST_REPO"
+fi
+
+# Fetch source issue details using GraphQL for complete information
+info "Fetching issue details..."
+
+ISSUE_QUERY='
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      title
+      body
+      labels(first: 100) {
+        nodes {
+          name
+        }
+      }
+      assignees(first: 10) {
+        nodes {
+          login
+        }
+      }
+      milestone {
+        title
+      }
+      projectsV2(first: 10) {
+        nodes {
+          title
+        }
+      }
+    }
+  }
+}
+'
+
+PR_QUERY='
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      title
+      body
+      labels(first: 100) {
+        nodes {
+          name
+        }
+      }
+      assignees(first: 10) {
+        nodes {
+          login
+        }
+      }
+      milestone {
+        title
+      }
+      projectsV2(first: 10) {
+        nodes {
+          title
+        }
+      }
+    }
+  }
+}
+'
+
+# Split owner and repo name
+IFS='/' read -r OWNER REPO_NAME <<< "$SOURCE_REPO"
+
+# Execute GraphQL query for issue (allow failure for fallback to PR)
+ISSUE_DATA=$(gh api graphql -f query="$ISSUE_QUERY" -f owner="$OWNER" -f repo="$REPO_NAME" -F number="$SOURCE_ISSUE_NUMBER" 2>/dev/null || true)
+
+# Parse issue data
+TITLE=$(echo "$ISSUE_DATA" | jq -r '.data.repository.issue.title // empty' 2>/dev/null)
+IS_PR=false
+
+# If issue not found, try as pull request
+if [[ -z "$TITLE" ]] || [[ "$TITLE" == "null" ]]; then
+  info "Not found as issue, trying as pull request..."
+  if ! ISSUE_DATA=$(gh api graphql -f query="$PR_QUERY" -f owner="$OWNER" -f repo="$REPO_NAME" -F number="$SOURCE_ISSUE_NUMBER" 2>&1); then
+    error "Failed to fetch #$SOURCE_ISSUE_NUMBER from $SOURCE_REPO. Details: $ISSUE_DATA"
+  fi
+  
+  TITLE=$(echo "$ISSUE_DATA" | jq -r '.data.repository.pullRequest.title // empty' 2>/dev/null)
+  
+  if [[ -z "$TITLE" ]] || [[ "$TITLE" == "null" ]]; then
+    error "Issue or pull request #$SOURCE_ISSUE_NUMBER not found in $SOURCE_REPO"
+  fi
+  
+  IS_PR=true
+  info "Found as pull request #$SOURCE_ISSUE_NUMBER"
+  BODY=$(echo "$ISSUE_DATA" | jq -r '.data.repository.pullRequest.body // ""')
+  LABELS=$(echo "$ISSUE_DATA" | jq -r '.data.repository.pullRequest.labels.nodes[].name' | tr '\n' ',' | sed 's/,$//')
+  ASSIGNEES=$(echo "$ISSUE_DATA" | jq -r '.data.repository.pullRequest.assignees.nodes[].login' | tr '\n' ',' | sed 's/,$//')
+  MILESTONE=$(echo "$ISSUE_DATA" | jq -r '.data.repository.pullRequest.milestone.title // ""')
+else
+  info "Found as issue #$SOURCE_ISSUE_NUMBER"
+  BODY=$(echo "$ISSUE_DATA" | jq -r '.data.repository.issue.body // ""')
+  LABELS=$(echo "$ISSUE_DATA" | jq -r '.data.repository.issue.labels.nodes[].name' | tr '\n' ',' | sed 's/,$//')
+  ASSIGNEES=$(echo "$ISSUE_DATA" | jq -r '.data.repository.issue.assignees.nodes[].login' | tr '\n' ',' | sed 's/,$//')
+  MILESTONE=$(echo "$ISSUE_DATA" | jq -r '.data.repository.issue.milestone.title // ""')
+fi
+
+# Apply overrides
+if [[ -n "$OVERRIDE_TITLE" ]]; then
+  TITLE="$OVERRIDE_TITLE"
+  info "Using custom title"
+fi
+
+if [[ -n "$OVERRIDE_BODY" ]]; then
+  BODY="$OVERRIDE_BODY"
+  info "Using custom body (source reference will not be added)"
+fi
+
+if [[ "${#OVERRIDE_LABELS[@]}" -gt 0 ]]; then
+  # Combine all label arguments (handle comma-separated and multiple flags)
+  LABELS=""
+  for label_arg in "${OVERRIDE_LABELS[@]}"; do
+    if [[ -n "$LABELS" ]]; then
+      LABELS="$LABELS,$label_arg"
+    else
+      LABELS="$label_arg"
+    fi
+  done
+  info "Using custom labels: $LABELS"
+fi
+
+if [[ "${#OVERRIDE_ASSIGNEES[@]}" -gt 0 ]]; then
+  # Combine all assignee arguments (handle comma-separated and multiple flags)
+  ASSIGNEES=""
+  for assignee_arg in "${OVERRIDE_ASSIGNEES[@]}"; do
+    if [[ -n "$ASSIGNEES" ]]; then
+      ASSIGNEES="$ASSIGNEES,$assignee_arg"
+    else
+      ASSIGNEES="$assignee_arg"
+    fi
+  done
+  info "Using custom assignees: $ASSIGNEES"
+fi
+
+if [[ -n "$OVERRIDE_MILESTONE" ]]; then
+  MILESTONE="$OVERRIDE_MILESTONE"
+  info "Using custom milestone: $MILESTONE"
+fi
+
+# Add source reference to body (unless body was overridden)
+if [[ "$IS_PR" == "true" ]]; then
+  SOURCE_URL="https://github.com/$SOURCE_REPO/pull/$SOURCE_ISSUE_NUMBER"
+  SOURCE_TYPE="pull request"
+else
+  SOURCE_URL="https://github.com/$SOURCE_REPO/issues/$SOURCE_ISSUE_NUMBER"
+  SOURCE_TYPE="issue"
+fi
+
+if [[ -z "$OVERRIDE_BODY" ]]; then
+  if [[ -n "$BODY" ]]; then
+    NEW_BODY="$BODY
+
+---
+*Copied from $SOURCE_TYPE $SOURCE_URL*"
+  else
+    NEW_BODY="*Copied from $SOURCE_TYPE $SOURCE_URL*"
+  fi
+else
+  # Use the overridden body as-is
+  NEW_BODY="$BODY"
+fi
+
+# Create the new issue
+info "Creating new issue in $DEST_REPO..."
+
+CREATE_ARGS=("issue" "create" "-R" "$DEST_REPO" "-t" "$TITLE" "-b" "$NEW_BODY")
+
+# Add labels if present
+if [[ -n "$LABELS" ]]; then
+  CREATE_ARGS+=("-l" "$LABELS")
+fi
+
+# Add assignees if present
+if [[ -n "$ASSIGNEES" ]]; then
+  CREATE_ARGS+=("-a" "$ASSIGNEES")
+fi
+
+# Add milestone if present
+if [[ -n "$MILESTONE" ]] && [[ "$MILESTONE" != "null" ]]; then
+  CREATE_ARGS+=("-m" "$MILESTONE")
+fi
+
+# Add projects if override is specified
+if [[ "${#OVERRIDE_PROJECTS[@]}" -gt 0 ]]; then
+  for project in "${OVERRIDE_PROJECTS[@]}"; do
+    CREATE_ARGS+=("-p" "$project")
+  done
+fi
+
+# Create the issue and capture the output
+if ! NEW_ISSUE_URL=$(gh "${CREATE_ARGS[@]}" 2>&1); then
+  echo -e "${RED}Error: Failed to create issue in $DEST_REPO${NC}" >&2
+  echo -e "${RED}Details:${NC}" >&2
+  echo "$NEW_ISSUE_URL" >&2
+  echo -e "\n${YELLOW}Possible causes:${NC}" >&2
+  echo "  - Missing write access to the destination repository" >&2
+  echo "  - Labels or milestones don't exist in the destination repository" >&2
+  echo "  - Missing required GitHub CLI scopes (try: gh auth refresh -s 'read:project')" >&2
+  exit 1
+fi
+
+# Extract issue number from URL
+if [[ "$NEW_ISSUE_URL" =~ /issues/([0-9]+) ]]; then
+  NEW_ISSUE_NUMBER="${BASH_REMATCH[1]}"
+  success "✓ Successfully copied issue to $DEST_REPO #$NEW_ISSUE_NUMBER"
+  echo "$NEW_ISSUE_URL"
+  
+  # Add a comment to the original issue if copying to a different repo
+  if [[ "$SOURCE_REPO" != "$DEST_REPO" ]]; then
+    info "Adding reference comment to original issue..."
+    COMMENT_BODY="This issue has been copied to $NEW_ISSUE_URL"
+    gh issue comment "$SOURCE_ISSUE_NUMBER" -R "$SOURCE_REPO" -b "$COMMENT_BODY" 2>/dev/null || info "Note: Could not add comment to original issue (you may not have write access)"
+  fi
+else
+  success "✓ Successfully created issue in $DEST_REPO"
+  echo "$NEW_ISSUE_URL"
+fi
